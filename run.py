@@ -156,6 +156,172 @@ def train_ts2vec(raw_data, args, paths, model_mod):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+#  STAGE 1c — Multi-Task TS2Vec Training (Model-9: Contrastive + Supervised)
+# ═══════════════════════════════════════════════════════════════════════════════
+def train_multitask_ts2vec(raw_data, targets, args, paths, model_mod):
+    """Train the Target-Aware TS2Vec encoder with multi-task loss.
+
+    Combines hierarchical_contrastive_loss with supervised MSE loss during
+    Phase 1 pre-training. This forces TS2Vec embeddings to be both deeply
+    contextualized AND target-aligned, without breaking the receptive field.
+    """
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    logging.info(f"[Multi-Task] Target-Aware TS2Vec Training on: {device}")
+
+    dataset = model_mod.TS2VecDataset(raw_data, targets=targets, crop_length=200, horizon=args.horizon)
+    dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
+
+    model = model_mod.Encoder(input_dims=5, hidden_dims=64, output_dims=320)
+    if torch.cuda.device_count() > 1:
+        logging.info(f"Using {torch.cuda.device_count()} GPUs via DataParallel!")
+        model = nn.DataParallel(model)
+    model = model.to(device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+
+    model.train()
+    logging.info("Starting Multi-Task TS2Vec Training (Contrastive + Supervised)...")
+    for epoch in range(args.ts2vec_epochs):
+        epoch_loss = 0
+        for i, (batch, target_vals) in enumerate(dataloader):
+            batch, target_vals = batch.to(device), target_vals.to(device)
+            optimizer.zero_grad()
+
+            # Contrastive branch: random masking (standard TS2Vec)
+            mask1 = (torch.rand(batch.shape[:2], device=device) < 0.5)
+            mask2 = (torch.rand(batch.shape[:2], device=device) < 0.5)
+
+            core = model.module if isinstance(model, nn.DataParallel) else model
+            z1 = core(batch, mask=mask1)
+            z2 = core(batch, mask=mask2)
+
+            # Supervised branch: unmasked forward with target prediction
+            _, pred = core.forward_with_target(batch)
+
+            # Combined multi-task loss
+            loss = model_mod.encoder_loss(z1, z2, pred, target_vals, lam=0.5)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            epoch_loss += loss.item()
+            if (i + 1) % 500 == 0:
+                logging.info(
+                    f"Epoch [{epoch+1}/{args.ts2vec_epochs}], "
+                    f"Step [{i+1}/{len(dataloader)}] | Loss: {loss.item():.4f}"
+                )
+
+        avg = epoch_loss / len(dataloader)
+        logging.info(f"Epoch [{epoch+1}/{args.ts2vec_epochs}] Completed | Avg Loss: {avg:.4f}")
+
+    # Save encoder weights (discard the target_head)
+    logging.info("Saving Target-Aware TS2Vec weights (target head discarded)...")
+    if isinstance(model, nn.DataParallel):
+        full_sd = model.module.state_dict()
+    else:
+        full_sd = model.state_dict()
+    # Remove target_head keys so we only save the encoder
+    encoder_sd = {k: v for k, v in full_sd.items() if not k.startswith('target_head')}
+    torch.save(encoder_sd, paths['ts2vec_weights'])
+
+    # Extract embeddings using just the encoder (no target head)
+    logging.info("Extracting final target-aware embeddings...")
+    model.eval()
+    all_emb = []
+    with torch.no_grad():
+        core = model.module if isinstance(model, nn.DataParallel) else model
+        for s in range(raw_data.shape[0]):
+            t = torch.tensor(raw_data[s:s+1], dtype=torch.float32).to(device)
+            emb = core(t)
+            all_emb.append(emb.cpu().numpy().squeeze(0))
+    embeddings = np.array(all_emb)
+
+    np.save(paths['embeddings'], embeddings)
+    logging.info(f"Target-Aware Embeddings saved. Shape: {embeddings.shape}")
+    return embeddings
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  STAGE 1b — Supervised LSTM Encoder Training (Ablation: Model-5, Model-6)
+# ═══════════════════════════════════════════════════════════════════════════════
+def train_supervised_encoder(raw_data, targets, args, paths, model_mod):
+    """Train the LSTM encoder supervisedly and extract embeddings.
+
+    This is the ablation alternative to train_ts2vec(). Instead of contrastive
+    loss, the encoder is trained with MSE loss on pollutant forecasting.
+    After training, the projection head is discarded and only the encoder
+    embeddings are kept.
+    """
+    from models.model_5.encoder import SupervisedProjection
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    logging.info(f"[Ablation] Supervised LSTM Encoder Training on: {device}")
+
+    dataset = model_mod.TS2VecDataset(raw_data, targets=targets, crop_length=200, horizon=args.horizon)
+    dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
+
+    encoder = model_mod.Encoder(input_dims=raw_data.shape[2], hidden_dims=64, output_dims=320)
+    model = SupervisedProjection(encoder)
+    if torch.cuda.device_count() > 1:
+        logging.info(f"Using {torch.cuda.device_count()} GPUs via DataParallel!")
+        model = nn.DataParallel(model)
+    model = model.to(device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    criterion = nn.MSELoss()
+
+    model.train()
+    logging.info("Starting Supervised Encoder Training...")
+    for epoch in range(args.ts2vec_epochs):
+        epoch_loss = 0
+        for i, (x, y) in enumerate(dataloader):
+            x, y = x.to(device), y.to(device)
+            optimizer.zero_grad()
+
+            pred = model(x)
+            loss = criterion(pred, y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            epoch_loss += loss.item()
+            if (i + 1) % 500 == 0:
+                logging.info(
+                    f"Epoch [{epoch+1}/{args.ts2vec_epochs}], "
+                    f"Step [{i+1}/{len(dataloader)}] | Loss: {loss.item():.4f}"
+                )
+
+        avg = epoch_loss / len(dataloader)
+        logging.info(f"Epoch [{epoch+1}/{args.ts2vec_epochs}] Completed | Avg Loss: {avg:.4f}")
+
+    # Save encoder weights (discard the projection head)
+    logging.info("Saving LSTM encoder weights (projection head discarded)...")
+    if isinstance(model, nn.DataParallel):
+        encoder_sd = model.module.encoder.state_dict()
+    else:
+        encoder_sd = model.encoder.state_dict()
+    torch.save(encoder_sd, paths['ts2vec_weights'])
+
+    # Extract embeddings using just the encoder
+    logging.info("Extracting final LSTM embeddings...")
+    encoder_only = model_mod.Encoder(input_dims=raw_data.shape[2], hidden_dims=64, output_dims=320).to(device)
+    encoder_only.load_state_dict(encoder_sd)
+    encoder_only.eval()
+
+    all_emb = []
+    with torch.no_grad():
+        for s in range(raw_data.shape[0]):
+            t = torch.tensor(raw_data[s:s+1], dtype=torch.float32).to(device)
+            emb = encoder_only(t)
+            all_emb.append(emb.cpu().numpy().squeeze(0))
+    embeddings = np.array(all_emb)
+
+    np.save(paths['embeddings'], embeddings)
+    logging.info(f"LSTM Embeddings saved. Shape: {embeddings.shape}")
+    return embeddings
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 #  STAGE 2 — Supervised Forecasting Head
 # ═══════════════════════════════════════════════════════════════════════════════
 def train_forecast_head(embeddings, targets, args, paths, model_mod):
@@ -342,8 +508,14 @@ def evaluate_stations(embeddings, targets, station_names, args, paths, val_loade
             plot_ys.append(targets[i, j + args.window_size - 1 + args.horizon])
             
         xt = torch.tensor(np.array(plot_xs), dtype=torch.float32).to(device)
+        p_preds_list = []
         with torch.no_grad():
-            p_preds = eval_model(xt).cpu().numpy()
+            chunk_size = 64
+            for c_start in range(0, xt.shape[0], chunk_size):
+                chunk = xt[c_start:c_start + chunk_size]
+                chunk_preds = eval_model(chunk).cpu().numpy()
+                p_preds_list.append(chunk_preds)
+        p_preds = np.concatenate(p_preds_list, axis=0)
             
         if is_graph or is_frozen_graph:
             # p_preds: (plot_len, Num_Stations)
@@ -504,7 +676,13 @@ def main():
             elif args.evaluate_only:
                 raise FileNotFoundError("Embeddings not found but evaluate-only flag is set!")
             else:
-                embeddings = train_ts2vec(data, args, paths, model_mod)
+                # Route to supervised or contrastive encoder training
+                if getattr(model_mod, 'IS_SUPERVISED_ENCODER', False):
+                    embeddings = train_supervised_encoder(data, targets, args, paths, model_mod)
+                elif getattr(model_mod, 'IS_MULTITASK_ENCODER', False):
+                    embeddings = train_multitask_ts2vec(data, targets, args, paths, model_mod)
+                else:
+                    embeddings = train_ts2vec(data, args, paths, model_mod)
 
         if args.evaluate_only or args.test_year:
             logging.info("Skipping training. Running evaluation only.")
